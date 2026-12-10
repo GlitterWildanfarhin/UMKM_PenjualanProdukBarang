@@ -11,6 +11,9 @@ const jwt = require('jsonwebtoken');
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const jwtSecret = process.env.JWT_SECRET || 'local-dev-only-change-this-secret';
+if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || jwtSecret.length < 32)) {
+  throw new Error('JWT_SECRET wajib diisi dengan minimal 32 karakter pada lingkungan production.');
+}
 const databaseDirectory = path.join(__dirname, '..', 'data');
 
 fs.mkdirSync(databaseDirectory, { recursive: true });
@@ -54,6 +57,13 @@ database.exec(`
 `);
 
 const categories = ['Batik', 'Anyaman', 'Kerajinan Tangan', 'Aksesoris'];
+const orderStatuses = ['pending', 'processing', 'shipped', 'completed', 'cancelled'];
+
+function pagination(query) {
+  const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(query.limit, 10) || 12));
+  return { page, limit, offset: (page - 1) * limit };
+}
 const productCount = database.prepare('SELECT COUNT(*) AS count FROM products').get().count;
 
 if (productCount === 0) {
@@ -130,31 +140,37 @@ app.get('/api/categories', (_request, response) => {
   response.json(categories);
 });
 
-app.get('/api/products', (request, response) => {
-  const search = String(request.query.search || '').trim();
-  const category = String(request.query.category || '').trim();
-  const page = Math.max(1, Number.parseInt(request.query.page, 10) || 1);
-  const limit = Math.min(50, Math.max(1, Number.parseInt(request.query.limit, 10) || 12));
-  const conditions = [];
-  const parameters = [];
+app.get('/api/products', (request, response, next) => {
+  try {
+    const search = String(request.query.search || '').trim().slice(0, 100);
+    const category = String(request.query.category || '').trim();
+    const stockStatus = String(request.query.stockStatus || '').trim();
+    const { page, limit, offset } = pagination(request.query);
+    const sortBy = String(request.query.sortBy || 'newest');
+    const sortOrder = String(request.query.sortOrder || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+    const sortColumns = { newest: 'id', name: 'name', price: 'price' };
+    if (category && !categories.includes(category)) throw httpError(400, 'Kategori filter tidak valid.');
+    if (stockStatus && !['available', 'out_of_stock'].includes(stockStatus)) throw httpError(400, 'Filter stok tidak valid.');
+    if (!sortColumns[sortBy]) throw httpError(400, 'sortBy hanya boleh newest, name, atau price.');
 
-  if (search) {
-    conditions.push('(name LIKE ? OR description LIKE ?)');
-    parameters.push(`%${search}%`, `%${search}%`);
-  }
-  if (category) {
-    conditions.push('category = ?');
-    parameters.push(category);
-  }
+    const conditions = [];
+    const parameters = [];
+    if (search) {
+      conditions.push('(name LIKE ? OR description LIKE ?)');
+      parameters.push(`%${search}%`, `%${search}%`);
+    }
+    if (category) { conditions.push('category = ?'); parameters.push(category); }
+    if (stockStatus === 'available') conditions.push('stock > 0');
+    if (stockStatus === 'out_of_stock') conditions.push('stock = 0');
 
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const total = database.prepare(`SELECT COUNT(*) AS count FROM products ${where}`).get(...parameters).count;
-  const products = database.prepare(`
-    SELECT id, name, description, category, price, stock, image_url AS imageUrl
-    FROM products ${where} ORDER BY id LIMIT ? OFFSET ?
-  `).all(...parameters, limit, (page - 1) * limit);
-
-  response.json({ items: products, page, limit, total });
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const total = database.prepare(`SELECT COUNT(*) AS count FROM products ${where}`).get(...parameters).count;
+    const products = database.prepare(`
+      SELECT id, name, description, category, price, stock, image_url AS imageUrl
+      FROM products ${where} ORDER BY ${sortColumns[sortBy]} ${sortOrder}, id DESC LIMIT ? OFFSET ?
+    `).all(...parameters, limit, offset);
+    response.json({ items: products, page, limit, total, totalPages: Math.ceil(total / limit) });
+  } catch (error) { next(error); }
 });
 
 app.get('/api/products/:id', (request, response, next) => {
@@ -343,23 +359,34 @@ app.get('/api/admin/dashboard', authenticate, requireAdmin, (_request, response)
   response.json({ ...summary, latestOrders });
 });
 
-app.get('/api/admin/orders', authenticate, requireAdmin, (_request, response) => {
-  const orders = database.prepare(`
-    SELECT orders.id, orders.status, orders.total, orders.created_at AS createdAt,
-      users.name AS customerName, users.email AS customerEmail
-    FROM orders JOIN users ON users.id = orders.user_id ORDER BY orders.id DESC
-  `).all();
-  response.json(orders);
+app.get('/api/admin/orders', authenticate, requireAdmin, (request, response, next) => {
+  try {
+    const status = String(request.query.status || '').trim();
+    const { page, limit, offset } = pagination(request.query);
+    if (status && !orderStatuses.includes(status)) throw httpError(400, 'Filter status pesanan tidak valid.');
+    const where = status ? 'WHERE orders.status = ?' : '';
+    const params = status ? [status] : [];
+    const total = database.prepare(`SELECT COUNT(*) AS count FROM orders ${where}`).get(...params).count;
+    const orders = database.prepare(`
+      SELECT orders.id, orders.status, orders.total, orders.created_at AS createdAt,
+        users.name AS customerName, users.email AS customerEmail
+      FROM orders JOIN users ON users.id = orders.user_id ${where}
+      ORDER BY orders.id DESC LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+    response.json({ items: orders, page, limit, total, totalPages: Math.ceil(total / limit) });
+  } catch (error) { next(error); }
 });
 
 app.patch('/api/admin/orders/:id/status', authenticate, requireAdmin, (request, response, next) => {
   try {
     const id = parsePositiveInteger(request.params.id, 'id');
-    const allowedStatuses = ['pending', 'processing', 'shipped', 'completed', 'cancelled'];
     const status = request.body.status;
-    if (!allowedStatuses.includes(status)) throw httpError(400, 'Status pesanan tidak valid.');
+    if (!orderStatuses.includes(status)) throw httpError(400, 'Status pesanan tidak valid.');
     const order = database.prepare('SELECT * FROM orders WHERE id = ?').get(id);
     if (!order) throw httpError(404, 'Pesanan tidak ditemukan.');
+    if (order.status === 'cancelled' && status !== 'cancelled') {
+      throw httpError(409, 'Pesanan yang sudah dibatalkan tidak dapat diaktifkan kembali.');
+    }
 
     database.exec('BEGIN IMMEDIATE');
     try {

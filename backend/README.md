@@ -1,34 +1,47 @@
-# LokalKarya Kediri API
+# LokalKarya Kediri – Backend API
 
-REST API untuk katalog dan transaksi marketplace UMKM lokal Kediri. Data disimpan di SQLite pada `backend/data/localkarya.sqlite` dan akan tetap ada setelah server dimatikan.
+REST API marketplace produk UMKM lokal menggunakan Node.js, Express 5, SQLite (`node:sqlite`), bcryptjs, dan JWT.
 
-## Menjalankan
+## Prasyarat dan instalasi
 
-Perlu Node.js 22.5 atau lebih baru.
+- Node.js 22.5 atau lebih baru.
+- Jalankan dari folder `backend`:
 
-```powershell
-cd backend
+```bash
 npm install
-Copy-Item .env.example .env
+```
+
+Salin `.env.example` menjadi `.env`, lalu ubah `JWT_SECRET`, `ADMIN_EMAIL`, dan `ADMIN_PASSWORD`. Jalankan:
+
+```bash
 npm run dev
 ```
 
-Server berjalan di `http://localhost:3000`. Endpoint pemeriksaan: `GET /api/health`.
+API tersedia di `http://localhost:3000`; pemeriksaan layanan: `GET /api/health`.
 
-Admin demo lokal: `admin@localkarya.test` / `KediriDemo123!`. Ganti `JWT_SECRET` dan `ADMIN_PASSWORD` di `.env` sebelum memakai backend di lingkungan selain lokal. Kredensial demo ini tidak aman untuk produksi.
+## Fitur
 
-## Endpoint
+- Registrasi/login, bcrypt password hashing, JWT 7 hari.
+- Role-based access control: customer dan admin.
+- CRUD produk khusus admin.
+- Katalog publik dengan pencarian, filter kategori/ketersediaan stok, pengurutan, dan pagination.
+- Checkout transaksional, pemeriksaan stok, pengurangan stok, dan riwayat pesanan.
+- Dashboard admin, daftar pesanan dengan filter status dan pagination, serta perubahan status.
+- Validasi input, kode HTTP konsisten, dan error response JSON.
 
-- `GET /api/categories`
-- `GET /api/products?search=&category=&page=1&limit=12`
-- `GET /api/products/:id`
-- `POST /api/auth/register` dengan `{ "name", "email", "password" }`
-- `POST /api/auth/login` dengan `{ "email", "password" }`
-- `POST /api/orders` dengan token customer dan `{ "items": [{ "productId", "quantity" }] }`
-- `GET /api/orders/me` dengan token pengguna
-- `POST /api/products`, `PUT /api/products/:id`, `DELETE /api/products/:id` (admin)
-- `GET /api/admin/dashboard`, `GET /api/admin/orders`, `PATCH /api/admin/orders/:id/status` (admin)
+## Endpoint dan panduan
 
-Kirim token dengan header `Authorization: Bearer <token>`. Harga menggunakan bilangan rupiah, misalnya `150000` berarti Rp150.000. Kategori: `Batik`, `Anyaman`, `Kerajinan Tangan`, dan `Aksesoris`.
+Lihat [`docs/API.md`](docs/API.md) untuk kontrak endpoint, parameter, contoh payload, dan kode respons. Lihat [`docs/DATABASE.md`](docs/DATABASE.md) untuk ERD konseptual, relasi, dan kamus data.
 
-Frontend dapat diizinkan melalui `CORS_ORIGIN` di `.env`; pisahkan beberapa origin dengan koma.
+## Database
+
+Database tersimpan pada `data/localkarya.sqlite` dan dibuat otomatis ketika server pertama kali berjalan. Folder data lokal tidak di-commit; data awal produk dan akun admin dibuat dari konfigurasi environment saat database kosong.
+
+**Teknologi saat ini adalah SQLite lokal, bukan Supabase.** Migrasi ke Supabase memerlukan perubahan lapisan database dan pengujian ulang.
+
+## Keamanan
+
+- Jangan commit `.env` atau file database lokal.
+- Gunakan `JWT_SECRET` acak minimal 32 karakter pada production.
+- Atur `CORS_ORIGIN` ke origin frontend yang dipercaya (pisahkan dengan koma).
+- Ganti password admin demo sebelum penggunaan bersama/production.
