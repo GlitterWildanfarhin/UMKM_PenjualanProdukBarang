@@ -1,8 +1,7 @@
+
 require('dotenv').config();
 
-const path = require('node:path');
-const fs = require('node:fs');
-const { DatabaseSync } = require('node:sqlite');
+const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const cors = require('cors');
 const express = require('express');
@@ -11,86 +10,28 @@ const jwt = require('jsonwebtoken');
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const jwtSecret = process.env.JWT_SECRET || 'local-dev-only-change-this-secret';
-if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || jwtSecret.length < 32)) {
+
+if (
+  process.env.NODE_ENV === 'production' &&
+  (!process.env.JWT_SECRET || jwtSecret.length < 32)
+) {
   throw new Error('JWT_SECRET wajib diisi dengan minimal 32 karakter pada lingkungan production.');
 }
-const databaseDirectory = path.join(__dirname, '..', 'data');
 
-fs.mkdirSync(databaseDirectory, { recursive: true });
-
-const database = new DatabaseSync(path.join(databaseDirectory, 'localkarya.sqlite'));
-database.exec(`
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin')),
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL,
-    price INTEGER NOT NULL CHECK (price >= 0),
-    stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
-    image_url TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    status TEXT NOT NULL DEFAULT 'pending',
-    total INTEGER NOT NULL CHECK (total >= 0),
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE TABLE IF NOT EXISTS order_items (
-    id INTEGER PRIMARY KEY,
-    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
-    product_name TEXT NOT NULL,
-    price INTEGER NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0)
-  );
-`);
+const pool = new Pool({
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 5432),
+  database: process.env.DB_NAME,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+});
 
 const categories = ['Batik', 'Anyaman', 'Kerajinan Tangan', 'Aksesoris'];
 const orderStatuses = ['pending', 'processing', 'shipped', 'completed', 'cancelled'];
 
-function pagination(query) {
-  const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
-  const limit = Math.min(50, Math.max(1, Number.parseInt(query.limit, 10) || 12));
-  return { page, limit, offset: (page - 1) * limit };
-}
-const productCount = database.prepare('SELECT COUNT(*) AS count FROM products').get().count;
-
-if (productCount === 0) {
-  const addProduct = database.prepare(`
-    INSERT INTO products (name, description, category, price, stock)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  const seedProducts = [
-    ['Batik Kediri Motif Simbol', 'Batik tulis dengan motif khas Kediri, dibuat oleh pengrajin lokal.', 'Batik', 150000, 12],
-    ['Anyaman Bambu Tas', 'Tas anyaman bambu ringan untuk kebutuhan sehari-hari.', 'Anyaman', 85000, 8],
-    ['Kerajinan Kayu Miniatur', 'Miniatur rumah tradisional dari kayu pilihan.', 'Kerajinan Tangan', 120000, 6],
-    ['Aksesoris Gelang Batik', 'Gelang kain batik buatan tangan dengan motif pilihan.', 'Aksesoris', 50000, 20],
-    ['Batik Tulis Modern', 'Kain batik tulis dengan perpaduan motif klasik dan modern.', 'Batik', 180000, 4],
-  ];
-  for (const product of seedProducts) addProduct.run(...product);
-}
-
-const adminEmail = (process.env.ADMIN_EMAIL || 'admin@localkarya.test').trim().toLowerCase();
-const adminPassword = process.env.ADMIN_PASSWORD || 'KediriDemo123!';
-if (!database.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail)) {
-  const passwordHash = bcrypt.hashSync(adminPassword, 10);
-  database.prepare(`
-    INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')
-  `).run(process.env.ADMIN_NAME || 'Admin LokalKarya', adminEmail, passwordHash);
-}
-
-app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) || true }));
+app.use(cors({
+  origin: process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) || true,
+}));
 app.use(express.json({ limit: '1mb' }));
 
 function httpError(status, message) {
@@ -99,9 +40,29 @@ function httpError(status, message) {
   return error;
 }
 
+function asyncHandler(handler) {
+  return (request, response, next) => {
+    Promise.resolve(handler(request, response, next)).catch(next);
+  };
+}
+
+function pagination(query) {
+  const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(query.limit, 10) || 12));
+
+  return {
+    page,
+    limit,
+    offset: (page - 1) * limit,
+  };
+}
+
 function authenticate(request, _response, next) {
   const token = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
-  if (!token) return next(httpError(401, 'Silakan login terlebih dahulu.'));
+
+  if (!token) {
+    return next(httpError(401, 'Silakan login terlebih dahulu.'));
+  }
 
   try {
     request.user = jwt.verify(token, jwtSecret);
@@ -112,12 +73,20 @@ function authenticate(request, _response, next) {
 }
 
 function requireAdmin(request, _response, next) {
-  if (request.user?.role !== 'admin') return next(httpError(403, 'Akses khusus admin.'));
+  if (request.user?.role !== 'admin') {
+    return next(httpError(403, 'Akses khusus admin.'));
+  }
+
   return next();
 }
 
 function safeUser(user) {
-  return { id: user.id, name: user.name, email: user.email, role: user.role };
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+  };
 }
 
 function issueToken(user) {
@@ -126,307 +95,703 @@ function issueToken(user) {
 
 function parsePositiveInteger(value, fieldName) {
   const number = Number(value);
+
   if (!Number.isInteger(number) || number <= 0) {
     throw httpError(400, `${fieldName} harus berupa bilangan bulat positif.`);
   }
+
   return number;
 }
 
+// Inisialisasi tabel dan akun admin
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'customer'
+        CHECK (role IN ('customer', 'admin')),
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL,
+      price INTEGER NOT NULL CHECK (price >= 0),
+      stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+      image_url TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      status TEXT NOT NULL DEFAULT 'pending',
+      total INTEGER NOT NULL CHECK (total >= 0),
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS order_items (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id)
+        ON DELETE CASCADE,
+      product_id INTEGER REFERENCES products(id)
+        ON DELETE SET NULL,
+      product_name TEXT NOT NULL,
+      price INTEGER NOT NULL,
+      quantity INTEGER NOT NULL CHECK (quantity > 0)
+    );
+  `);
+
+  const productCount = await pool.query(
+    'SELECT COUNT(*)::int AS count FROM products'
+  );
+
+  if (productCount.rows[0].count === 0) {
+    const seedProducts = [
+      ['Batik Kediri Motif Simbol', 'Batik tulis dengan motif khas Kediri, dibuat oleh pengrajin lokal.', 'Batik', 150000, 12],
+      ['Anyaman Bambu Tas', 'Tas anyaman bambu ringan untuk kebutuhan sehari-hari.', 'Anyaman', 85000, 8],
+      ['Kerajinan Kayu Miniatur', 'Miniatur rumah tradisional dari kayu pilihan.', 'Kerajinan Tangan', 120000, 6],
+      ['Aksesoris Gelang Batik', 'Gelang kain batik buatan tangan dengan motif pilihan.', 'Aksesoris', 50000, 20],
+      ['Batik Tulis Modern', 'Kain batik tulis dengan perpaduan motif klasik dan modern.', 'Batik', 180000, 4],
+    ];
+
+    for (const product of seedProducts) {
+      await pool.query(
+        `INSERT INTO products (name, description, category, price, stock)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT DO NOTHING`,
+        product
+      );
+    }
+  }
+
+  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@localkarya.test')
+    .trim()
+    .toLowerCase();
+
+  const adminPassword = process.env.ADMIN_PASSWORD || 'KediriDemo123!';
+
+  const existingAdmin = await pool.query(
+    'SELECT id FROM users WHERE email = $1',
+    [adminEmail]
+  );
+
+  if (existingAdmin.rowCount === 0) {
+    const passwordHash = await bcrypt.hash(adminPassword, 10);
+
+    await pool.query(
+      `INSERT INTO users (name, email, password_hash, role)
+       VALUES ($1, $2, $3, 'admin')`,
+      [
+        process.env.ADMIN_NAME || 'Admin LokalKarya',
+        adminEmail,
+        passwordHash,
+      ]
+    );
+  }
+
+  console.log('Database PostgreSQL siap digunakan.');
+}
+
+// Health check
 app.get('/api/health', (_request, response) => {
-  response.json({ status: 'ok', service: 'LokalKarya Kediri API' });
+  response.json({
+    status: 'ok',
+    service: 'LokalKarya Kediri API',
+    database: 'PostgreSQL',
+  });
 });
 
+// Kategori
 app.get('/api/categories', (_request, response) => {
   response.json(categories);
 });
 
-app.get('/api/products', (request, response, next) => {
-  try {
-    const search = String(request.query.search || '').trim().slice(0, 100);
-    const category = String(request.query.category || '').trim();
-    const stockStatus = String(request.query.stockStatus || '').trim();
-    const { page, limit, offset } = pagination(request.query);
-    const sortBy = String(request.query.sortBy || 'newest');
-    const sortOrder = String(request.query.sortOrder || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
-    const sortColumns = { newest: 'id', name: 'name', price: 'price' };
-    if (category && !categories.includes(category)) throw httpError(400, 'Kategori filter tidak valid.');
-    if (stockStatus && !['available', 'out_of_stock'].includes(stockStatus)) throw httpError(400, 'Filter stok tidak valid.');
-    if (!sortColumns[sortBy]) throw httpError(400, 'sortBy hanya boleh newest, name, atau price.');
+// Daftar produk
+app.get('/api/products', asyncHandler(async (request, response) => {
+  const search = String(request.query.search || '').trim().slice(0, 100);
+  const category = String(request.query.category || '').trim();
+  const stockStatus = String(request.query.stockStatus || '').trim();
 
-    const conditions = [];
-    const parameters = [];
-    if (search) {
-      conditions.push('(name LIKE ? OR description LIKE ?)');
-      parameters.push(`%${search}%`, `%${search}%`);
-    }
-    if (category) { conditions.push('category = ?'); parameters.push(category); }
-    if (stockStatus === 'available') conditions.push('stock > 0');
-    if (stockStatus === 'out_of_stock') conditions.push('stock = 0');
+  const { page, limit, offset } = pagination(request.query);
 
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const total = database.prepare(`SELECT COUNT(*) AS count FROM products ${where}`).get(...parameters).count;
-    const products = database.prepare(`
-      SELECT id, name, description, category, price, stock, image_url AS imageUrl
-      FROM products ${where} ORDER BY ${sortColumns[sortBy]} ${sortOrder}, id DESC LIMIT ? OFFSET ?
-    `).all(...parameters, limit, offset);
-    response.json({ items: products, page, limit, total, totalPages: Math.ceil(total / limit) });
-  } catch (error) { next(error); }
-});
+  const sortBy = String(request.query.sortBy || 'newest');
+  const sortOrder = String(request.query.sortOrder || 'asc').toLowerCase() === 'desc'
+    ? 'DESC'
+    : 'ASC';
 
-app.get('/api/products/:id', (request, response, next) => {
-  try {
-    const id = parsePositiveInteger(request.params.id, 'id');
-    const product = database.prepare(`
-      SELECT id, name, description, category, price, stock, image_url AS imageUrl
-      FROM products WHERE id = ?
-    `).get(id);
-    if (!product) throw httpError(404, 'Produk tidak ditemukan.');
-    response.json(product);
-  } catch (error) {
-    next(error);
+  const sortColumns = {
+    newest: 'id',
+    name: 'name',
+    price: 'price',
+  };
+
+  if (category && !categories.includes(category)) {
+    throw httpError(400, 'Kategori filter tidak valid.');
   }
-});
 
-app.post('/api/auth/register', async (request, response, next) => {
-  try {
-    const name = String(request.body.name || '').trim();
-    const email = String(request.body.email || '').trim().toLowerCase();
-    const password = String(request.body.password || '');
-    if (!name || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8) {
-      throw httpError(400, 'Nama, email valid, dan kata sandi minimal 8 karakter wajib diisi.');
-    }
-
-    const passwordHash = await bcrypt.hash(password, 10);
-    const result = database.prepare(`
-      INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'customer')
-    `).run(name, email, passwordHash);
-    const user = database.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
-    response.status(201).json({ user, token: issueToken(user) });
-  } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') return next(httpError(409, 'Email sudah terdaftar.'));
-    return next(error);
+  if (stockStatus && !['available', 'out_of_stock'].includes(stockStatus)) {
+    throw httpError(400, 'Filter stok tidak valid.');
   }
-});
 
-app.post('/api/auth/login', async (request, response, next) => {
-  try {
-    const email = String(request.body.email || '').trim().toLowerCase();
-    const password = String(request.body.password || '');
-    const user = database.prepare('SELECT * FROM users WHERE email = ?').get(email);
-    if (!user || !(await bcrypt.compare(password, user.password_hash))) {
-      throw httpError(401, 'Email atau kata sandi salah.');
-    }
-    response.json({ user: safeUser(user), token: issueToken(user) });
-  } catch (error) {
-    next(error);
+  if (!sortColumns[sortBy]) {
+    throw httpError(400, 'sortBy hanya boleh newest, name, atau price.');
   }
-});
 
-app.post('/api/products', authenticate, requireAdmin, (request, response, next) => {
-  try {
-    const { name, description = '', category, price, stock = 0, imageUrl = '' } = request.body;
-    const numericPrice = Number(price);
-    const numericStock = Number(stock);
-    if (!String(name || '').trim() || !categories.includes(category) || !Number.isInteger(numericPrice) || numericPrice < 0 || !Number.isInteger(numericStock) || numericStock < 0) {
-      throw httpError(400, 'Nama, kategori yang valid, harga, dan stok wajib diisi dengan benar.');
-    }
-    const result = database.prepare(`
-      INSERT INTO products (name, description, category, price, stock, image_url)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(String(name).trim(), String(description), category, numericPrice, numericStock, String(imageUrl));
-    response.status(201).json(database.prepare(`
-      SELECT id, name, description, category, price, stock, image_url AS imageUrl
-      FROM products WHERE id = ?
-    `).get(Number(result.lastInsertRowid)));
-  } catch (error) {
-    next(error);
+  const conditions = [];
+  const parameters = [];
+
+  if (search) {
+    parameters.push(`%${search}%`);
+    conditions.push(`(name ILIKE $${parameters.length} OR description ILIKE $${parameters.length})`);
   }
-});
 
-app.put('/api/products/:id', authenticate, requireAdmin, (request, response, next) => {
-  try {
-    const id = parsePositiveInteger(request.params.id, 'id');
-    const current = database.prepare('SELECT * FROM products WHERE id = ?').get(id);
-    if (!current) throw httpError(404, 'Produk tidak ditemukan.');
-    const input = request.body;
-    const product = {
-      name: String(input.name ?? current.name).trim(),
-      description: String(input.description ?? current.description),
-      category: input.category ?? current.category,
-      price: Number(input.price ?? current.price),
-      stock: Number(input.stock ?? current.stock),
-      imageUrl: String(input.imageUrl ?? current.image_url),
-    };
-    if (!product.name || !categories.includes(product.category) || !Number.isInteger(product.price) || product.price < 0 || !Number.isInteger(product.stock) || product.stock < 0) {
-      throw httpError(400, 'Data produk tidak valid.');
-    }
-    database.prepare(`
-      UPDATE products SET name = ?, description = ?, category = ?, price = ?, stock = ?, image_url = ?
-      WHERE id = ?
-    `).run(product.name, product.description, product.category, product.price, product.stock, product.imageUrl, id);
-    response.json(database.prepare(`
-      SELECT id, name, description, category, price, stock, image_url AS imageUrl
-      FROM products WHERE id = ?
-    `).get(id));
-  } catch (error) {
-    next(error);
+  if (category) {
+    parameters.push(category);
+    conditions.push(`category = $${parameters.length}`);
   }
-});
 
-app.delete('/api/products/:id', authenticate, requireAdmin, (request, response, next) => {
-  try {
-    const id = parsePositiveInteger(request.params.id, 'id');
-    const result = database.prepare('DELETE FROM products WHERE id = ?').run(id);
-    if (!result.changes) throw httpError(404, 'Produk tidak ditemukan.');
-    response.status(204).end();
-  } catch (error) {
-    next(error);
+  if (stockStatus === 'available') {
+    conditions.push('stock > 0');
   }
-});
 
-app.post('/api/orders', authenticate, (request, response, next) => {
-  try {
-    if (!Array.isArray(request.body.items) || request.body.items.length === 0) {
-      throw httpError(400, 'Pesanan harus memiliki minimal satu produk.');
-    }
-    const quantities = new Map();
-    for (const item of request.body.items) {
-      const productId = parsePositiveInteger(item.productId, 'productId');
-      const quantity = parsePositiveInteger(item.quantity, 'quantity');
-      quantities.set(productId, (quantities.get(productId) || 0) + quantity);
-    }
-
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      const selectedProducts = [];
-      let total = 0;
-      for (const [productId, quantity] of quantities) {
-        const product = database.prepare('SELECT * FROM products WHERE id = ?').get(productId);
-        if (!product) throw httpError(404, `Produk dengan id ${productId} tidak ditemukan.`);
-        if (product.stock < quantity) throw httpError(409, `Stok ${product.name} tidak mencukupi.`);
-        total += product.price * quantity;
-        selectedProducts.push({ ...product, quantity });
-      }
-
-      const orderResult = database.prepare('INSERT INTO orders (user_id, total) VALUES (?, ?)').run(request.user.id, total);
-      const newOrderId = Number(orderResult.lastInsertRowid);
-      const addItem = database.prepare(`
-        INSERT INTO order_items (order_id, product_id, product_name, price, quantity)
-        VALUES (?, ?, ?, ?, ?)
-      `);
-      const reduceStock = database.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
-      for (const product of selectedProducts) {
-        addItem.run(newOrderId, product.id, product.name, product.price, product.quantity);
-        reduceStock.run(product.quantity, product.id);
-      }
-      database.exec('COMMIT');
-      response.status(201).json({ id: newOrderId, status: 'pending', total, items: selectedProducts.map(({ id, name, price, quantity }) => ({ productId: id, name, price, quantity })) });
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
-  } catch (error) {
-    next(error);
+  if (stockStatus === 'out_of_stock') {
+    conditions.push('stock = 0');
   }
-});
 
-app.get('/api/orders/me', authenticate, (request, response) => {
-  const orders = database.prepare(`
-    SELECT id, status, total, created_at AS createdAt FROM orders
-    WHERE user_id = ? ORDER BY id DESC
-  `).all(request.user.id);
-  const getItems = database.prepare(`
-    SELECT product_id AS productId, product_name AS name, price, quantity
-    FROM order_items WHERE order_id = ?
-  `);
-  response.json(orders.map((order) => ({ ...order, items: getItems.all(order.id) })));
-});
+  const where = conditions.length
+    ? `WHERE ${conditions.join(' AND ')}`
+    : '';
 
-app.get('/api/admin/dashboard', authenticate, requireAdmin, (_request, response) => {
-  const summary = database.prepare(`
+  const countResult = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM products ${where}`,
+    parameters
+  );
+
+  const total = countResult.rows[0].count;
+
+  const listParameters = [...parameters, limit, offset];
+
+  const productsResult = await pool.query(`
     SELECT
-      (SELECT COUNT(*) FROM products) AS totalProducts,
-      (SELECT COUNT(*) FROM orders) AS totalOrders,
-      (SELECT COALESCE(SUM(total), 0) FROM orders WHERE status != 'cancelled') AS totalRevenue,
-      (SELECT COUNT(*) FROM products WHERE stock <= 5) AS lowStockProducts
-  `).get();
-  const latestOrders = database.prepare(`
-    SELECT orders.id, orders.status, orders.total, orders.created_at AS createdAt,
-      users.name AS customerName
-    FROM orders JOIN users ON users.id = orders.user_id
-    ORDER BY orders.id DESC LIMIT 10
-  `).all();
-  response.json({ ...summary, latestOrders });
-});
+      id, name, description, category, price, stock,
+      image_url AS "imageUrl"
+    FROM products
+    ${where}
+    ORDER BY ${sortColumns[sortBy]} ${sortOrder}, id DESC
+    LIMIT $${listParameters.length - 1}
+    OFFSET $${listParameters.length}
+  `, listParameters);
 
-app.get('/api/admin/orders', authenticate, requireAdmin, (request, response, next) => {
-  try {
-    const status = String(request.query.status || '').trim();
-    const { page, limit, offset } = pagination(request.query);
-    if (status && !orderStatuses.includes(status)) throw httpError(400, 'Filter status pesanan tidak valid.');
-    const where = status ? 'WHERE orders.status = ?' : '';
-    const params = status ? [status] : [];
-    const total = database.prepare(`SELECT COUNT(*) AS count FROM orders ${where}`).get(...params).count;
-    const orders = database.prepare(`
-      SELECT orders.id, orders.status, orders.total, orders.created_at AS createdAt,
-        users.name AS customerName, users.email AS customerEmail
-      FROM orders JOIN users ON users.id = orders.user_id ${where}
-      ORDER BY orders.id DESC LIMIT ? OFFSET ?
-    `).all(...params, limit, offset);
-    response.json({ items: orders, page, limit, total, totalPages: Math.ceil(total / limit) });
-  } catch (error) { next(error); }
-});
+  response.json({
+    items: productsResult.rows,
+    page,
+    limit,
+    total,
+    totalPages: Math.ceil(total / limit),
+  });
+}));
 
-app.patch('/api/admin/orders/:id/status', authenticate, requireAdmin, (request, response, next) => {
+// Detail produk
+app.get('/api/products/:id', asyncHandler(async (request, response) => {
+  const id = parsePositiveInteger(request.params.id, 'id');
+
+  const result = await pool.query(`
+    SELECT
+      id, name, description, category, price, stock,
+      image_url AS "imageUrl"
+    FROM products
+    WHERE id = $1
+  `, [id]);
+
+  if (result.rowCount === 0) {
+    throw httpError(404, 'Produk tidak ditemukan.');
+  }
+
+  response.json(result.rows[0]);
+}));
+
+// Registrasi
+app.post('/api/auth/register', asyncHandler(async (request, response) => {
+  const name = String(request.body.name || '').trim();
+  const email = String(request.body.email || '').trim().toLowerCase();
+  const password = String(request.body.password || '');
+
+  if (!name || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8) {
+    throw httpError(400, 'Nama, email valid, dan kata sandi minimal 8 karakter wajib diisi.');
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+
   try {
-    const id = parsePositiveInteger(request.params.id, 'id');
-    const status = request.body.status;
-    if (!orderStatuses.includes(status)) throw httpError(400, 'Status pesanan tidak valid.');
-    const order = database.prepare('SELECT * FROM orders WHERE id = ?').get(id);
-    if (!order) throw httpError(404, 'Pesanan tidak ditemukan.');
+    const result = await pool.query(`
+      INSERT INTO users (name, email, password_hash, role)
+      VALUES ($1, $2, $3, 'customer')
+      RETURNING id, name, email, role
+    `, [name, email, passwordHash]);
+
+    const user = result.rows[0];
+
+    response.status(201).json({
+      user,
+      token: issueToken(user),
+    });
+  } catch (error) {
+    if (error.code === '23505') {
+      throw httpError(409, 'Email sudah terdaftar.');
+    }
+
+    throw error;
+  }
+}));
+
+// Login
+app.post('/api/auth/login', asyncHandler(async (request, response) => {
+  const email = String(request.body.email || '').trim().toLowerCase();
+  const password = String(request.body.password || '');
+
+  const result = await pool.query(
+    'SELECT * FROM users WHERE email = $1',
+    [email]
+  );
+
+  const user = result.rows[0];
+
+  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+    throw httpError(401, 'Email atau kata sandi salah.');
+  }
+
+  response.json({
+    user: safeUser(user),
+    token: issueToken(user),
+  });
+}));
+
+// Tambah produk (admin)
+app.post('/api/products', authenticate, requireAdmin, asyncHandler(async (request, response) => {
+  const {
+    name,
+    description = '',
+    category,
+    price,
+    stock = 0,
+    imageUrl = '',
+  } = request.body;
+
+  const numericPrice = Number(price);
+  const numericStock = Number(stock);
+
+  if (
+    !String(name || '').trim() ||
+    !categories.includes(category) ||
+    !Number.isInteger(numericPrice) ||
+    numericPrice < 0 ||
+    !Number.isInteger(numericStock) ||
+    numericStock < 0
+  ) {
+    throw httpError(400, 'Nama, kategori yang valid, harga, dan stok wajib diisi dengan benar.');
+  }
+
+  const result = await pool.query(`
+    INSERT INTO products (name, description, category, price, stock, image_url)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    RETURNING
+      id, name, description, category, price, stock,
+      image_url AS "imageUrl"
+  `, [
+    String(name).trim(),
+    String(description),
+    category,
+    numericPrice,
+    numericStock,
+    String(imageUrl),
+  ]);
+
+  response.status(201).json(result.rows[0]);
+}));
+
+// Ubah produk (admin)
+app.put('/api/products/:id', authenticate, requireAdmin, asyncHandler(async (request, response) => {
+  const id = parsePositiveInteger(request.params.id, 'id');
+
+  const currentResult = await pool.query(
+    'SELECT * FROM products WHERE id = $1',
+    [id]
+  );
+
+  const current = currentResult.rows[0];
+
+  if (!current) {
+    throw httpError(404, 'Produk tidak ditemukan.');
+  }
+
+  const input = request.body;
+
+  const product = {
+    name: String(input.name ?? current.name).trim(),
+    description: String(input.description ?? current.description),
+    category: input.category ?? current.category,
+    price: Number(input.price ?? current.price),
+    stock: Number(input.stock ?? current.stock),
+    imageUrl: String(input.imageUrl ?? current.image_url),
+  };
+
+  if (
+    !product.name ||
+    !categories.includes(product.category) ||
+    !Number.isInteger(product.price) ||
+    product.price < 0 ||
+    !Number.isInteger(product.stock) ||
+    product.stock < 0
+  ) {
+    throw httpError(400, 'Data produk tidak valid.');
+  }
+
+  const result = await pool.query(`
+    UPDATE products
+    SET name = $1, description = $2, category = $3,
+        price = $4, stock = $5, image_url = $6
+    WHERE id = $7
+    RETURNING
+      id, name, description, category, price, stock,
+      image_url AS "imageUrl"
+  `, [
+    product.name,
+    product.description,
+    product.category,
+    product.price,
+    product.stock,
+    product.imageUrl,
+    id,
+  ]);
+
+  response.json(result.rows[0]);
+}));
+
+// Hapus produk (admin)
+app.delete('/api/products/:id', authenticate, requireAdmin, asyncHandler(async (request, response) => {
+  const id = parsePositiveInteger(request.params.id, 'id');
+
+  const result = await pool.query(
+    'DELETE FROM products WHERE id = $1',
+    [id]
+  );
+
+  if (result.rowCount === 0) {
+    throw httpError(404, 'Produk tidak ditemukan.');
+  }
+
+  response.status(204).end();
+}));
+
+// Membuat pesanan
+app.post('/api/orders', authenticate, asyncHandler(async (request, response) => {
+  if (!Array.isArray(request.body.items) || request.body.items.length === 0) {
+    throw httpError(400, 'Pesanan harus memiliki minimal satu produk.');
+  }
+
+  const quantities = new Map();
+
+  for (const item of request.body.items) {
+    const productId = parsePositiveInteger(item.productId, 'productId');
+    const quantity = parsePositiveInteger(item.quantity, 'quantity');
+
+    quantities.set(
+      productId,
+      (quantities.get(productId) || 0) + quantity
+    );
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const selectedProducts = [];
+    let total = 0;
+
+    for (const [productId, quantity] of quantities) {
+      const result = await client.query(
+        'SELECT * FROM products WHERE id = $1 FOR UPDATE',
+        [productId]
+      );
+
+      const product = result.rows[0];
+
+      if (!product) {
+        throw httpError(404, `Produk dengan id ${productId} tidak ditemukan.`);
+      }
+
+      if (product.stock < quantity) {
+        throw httpError(409, `Stok ${product.name} tidak mencukupi.`);
+      }
+
+      total += product.price * quantity;
+      selectedProducts.push({ ...product, quantity });
+    }
+
+    const orderResult = await client.query(`
+      INSERT INTO orders (user_id, total)
+      VALUES ($1, $2)
+      RETURNING id
+    `, [request.user.id, total]);
+
+    const newOrderId = orderResult.rows[0].id;
+
+    for (const product of selectedProducts) {
+      await client.query(`
+        INSERT INTO order_items
+          (order_id, product_id, product_name, price, quantity)
+        VALUES ($1, $2, $3, $4, $5)
+      `, [
+        newOrderId,
+        product.id,
+        product.name,
+        product.price,
+        product.quantity,
+      ]);
+
+      await client.query(
+        'UPDATE products SET stock = stock - $1 WHERE id = $2',
+        [product.quantity, product.id]
+      );
+    }
+
+    await client.query('COMMIT');
+
+    response.status(201).json({
+      id: newOrderId,
+      status: 'pending',
+      total,
+      items: selectedProducts.map(({ id, name, price, quantity }) => ({
+        productId: id,
+        name,
+        price,
+        quantity,
+      })),
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}));
+
+// Riwayat pesanan pengguna
+app.get('/api/orders/me', authenticate, asyncHandler(async (request, response) => {
+  const ordersResult = await pool.query(`
+    SELECT id, status, total, created_at AS "createdAt"
+    FROM orders
+    WHERE user_id = $1
+    ORDER BY id DESC
+  `, [request.user.id]);
+
+  const orders = ordersResult.rows;
+
+  for (const order of orders) {
+    const itemsResult = await pool.query(`
+      SELECT
+        product_id AS "productId",
+        product_name AS name,
+        price,
+        quantity
+      FROM order_items
+      WHERE order_id = $1
+    `, [order.id]);
+
+    order.items = itemsResult.rows;
+  }
+
+  response.json(orders);
+}));
+
+// Dashboard admin
+app.get('/api/admin/dashboard', authenticate, requireAdmin, asyncHandler(async (_request, response) => {
+  const summaryResult = await pool.query(`
+    SELECT
+      (SELECT COUNT(*)::int FROM products) AS "totalProducts",
+      (SELECT COUNT(*)::int FROM orders) AS "totalOrders",
+      (SELECT COALESCE(SUM(total), 0) FROM orders WHERE status != 'cancelled') AS "totalRevenue",
+      (SELECT COUNT(*)::int FROM products WHERE stock <= 5) AS "lowStockProducts"
+  `);
+
+  const latestOrdersResult = await pool.query(`
+    SELECT
+      orders.id,
+      orders.status,
+      orders.total,
+      orders.created_at AS "createdAt",
+      users.name AS "customerName"
+    FROM orders
+    JOIN users ON users.id = orders.user_id
+    ORDER BY orders.id DESC
+    LIMIT 10
+  `);
+
+  response.json({
+    ...summaryResult.rows[0],
+    latestOrders: latestOrdersResult.rows,
+  });
+}));
+
+// Daftar pesanan admin
+app.get('/api/admin/orders', authenticate, requireAdmin, asyncHandler(async (request, response) => {
+  const status = String(request.query.status || '').trim();
+  const { page, limit, offset } = pagination(request.query);
+
+  if (status && !orderStatuses.includes(status)) {
+    throw httpError(400, 'Filter status pesanan tidak valid.');
+  }
+
+  const where = status ? 'WHERE orders.status = $1' : '';
+  const params = status ? [status] : [];
+
+  const totalResult = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM orders ${where}`,
+    params
+  );
+
+  const total = totalResult.rows[0].count;
+
+  const listParams = [...params, limit, offset];
+
+  const ordersResult = await pool.query(`
+    SELECT
+      orders.id,
+      orders.status,
+      orders.total,
+      orders.created_at AS "createdAt",
+      users.name AS "customerName",
+      users.email AS "customerEmail"
+    FROM orders
+    JOIN users ON users.id = orders.user_id
+    ${where}
+    ORDER BY orders.id DESC
+    LIMIT $${listParams.length - 1}
+    OFFSET $${listParams.length}
+  `, listParams);
+
+  response.json({
+    items: ordersResult.rows,
+    page,
+    limit,
+    total,
+    totalPages: Math.ceil(total / limit),
+  });
+}));
+
+// Mengubah status pesanan admin
+app.patch('/api/admin/orders/:id/status', authenticate, requireAdmin, asyncHandler(async (request, response) => {
+  const id = parsePositiveInteger(request.params.id, 'id');
+  const status = request.body.status;
+
+  if (!orderStatuses.includes(status)) {
+    throw httpError(400, 'Status pesanan tidak valid.');
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const orderResult = await client.query(
+      'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+      [id]
+    );
+
+    const order = orderResult.rows[0];
+
+    if (!order) {
+      throw httpError(404, 'Pesanan tidak ditemukan.');
+    }
+
     if (order.status === 'cancelled' && status !== 'cancelled') {
       throw httpError(409, 'Pesanan yang sudah dibatalkan tidak dapat diaktifkan kembali.');
     }
 
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      if (status === 'cancelled' && order.status !== 'cancelled') {
-        const items = database.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(id);
-        const restoreStock = database.prepare('UPDATE products SET stock = stock + ? WHERE id = ?');
-        for (const item of items) {
-          if (item.product_id !== null) restoreStock.run(item.quantity, item.product_id);
+    if (status === 'cancelled' && order.status !== 'cancelled') {
+      const itemsResult = await client.query(
+        'SELECT product_id, quantity FROM order_items WHERE order_id = $1',
+        [id]
+      );
+
+      for (const item of itemsResult.rows) {
+        if (item.product_id !== null) {
+          await client.query(
+            'UPDATE products SET stock = stock + $1 WHERE id = $2',
+            [item.quantity, item.product_id]
+          );
         }
       }
-      database.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, id);
-      database.exec('COMMIT');
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
     }
+
+    await client.query(
+      'UPDATE orders SET status = $1 WHERE id = $2',
+      [status, id]
+    );
+
+    await client.query('COMMIT');
+
     response.json({ id, status });
   } catch (error) {
-    next(error);
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
+}));
+
+// Endpoint tidak ditemukan
+app.use((_request, _response, next) => {
+  next(httpError(404, 'Endpoint tidak ditemukan.'));
 });
 
-app.use((_request, _response, next) => next(httpError(404, 'Endpoint tidak ditemukan.')));
-
+// Penanganan error
 app.use((error, _request, response, _next) => {
   const status = error.status || 500;
-  if (status >= 500) console.error(error);
-  response.status(status).json({ error: status >= 500 ? 'Terjadi kesalahan pada server.' : error.message });
-});
 
-const server = app.listen(port, () => {
-  console.log(`LokalKarya Kediri API berjalan di http://localhost:${port}`);
-});
+  if (status >= 500) {
+    console.error(error);
+  }
 
-function shutdown() {
-  server.close(() => {
-    database.close();
-    process.exit(0);
+  response.status(status).json({
+    error: status >= 500
+      ? 'Terjadi kesalahan pada server.'
+      : error.message,
   });
+});
+
+// Menjalankan server setelah database siap
+async function startServer() {
+  try {
+    await initializeDatabase();
+
+    const server = app.listen(port, () => {
+      console.log(`LokalKarya Kediri API berjalan di http://localhost:${port}`);
+    });
+
+    async function shutdown() {
+      console.log('\nMenutup server...');
+
+      server.close(async () => {
+        await pool.end();
+        process.exit(0);
+      });
+    }
+
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  } catch (error) {
+    console.error('Gagal menjalankan server:', error);
+    await pool.end();
+    process.exit(1);
+  }
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+startServer();

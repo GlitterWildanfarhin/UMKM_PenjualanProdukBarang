@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/*.sqlite
+data/*.sqlite-*
+
+# Backup backend SQLite
+src/server.sqlite-backup.js
