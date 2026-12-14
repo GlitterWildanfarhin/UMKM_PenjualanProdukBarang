@@ -1,47 +1,75 @@
 # LokalKarya Kediri – Backend API
 
-REST API marketplace produk UMKM lokal menggunakan Node.js, Express 5, SQLite (`node:sqlite`), bcryptjs, dan JWT.
+REST API marketplace produk UMKM lokal menggunakan Node.js, Express 5, PostgreSQL, `pg`, bcryptjs, dan JWT.
 
-## Prasyarat dan instalasi
+## Prasyarat
 
 - Node.js 22.5 atau lebih baru.
-- Jalankan dari folder `backend`:
+- PostgreSQL 14 atau lebih baru.
+- Database PostgreSQL kosong bernama `localkarya` (atau nama lain sesuai konfigurasi).
+
+## Instalasi dan konfigurasi
+
+Jalankan perintah dari folder `backend`:
 
 ```bash
 npm install
 ```
 
-Salin `.env.example` menjadi `.env`, lalu ubah `JWT_SECRET`, `ADMIN_EMAIL`, dan `ADMIN_PASSWORD`. Jalankan:
+Salin `.env.example` menjadi `.env`, lalu sesuaikan konfigurasi database, `JWT_SECRET`, `ADMIN_EMAIL`, dan `ADMIN_PASSWORD`.
+
+Aplikasi menerima salah satu cara konfigurasi koneksi berikut:
+
+- `DATABASE_URL`, atau
+- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, dan `DB_PASSWORD`.
+
+Jika `DATABASE_URL` diisi, konfigurasi tersebut yang digunakan.
+
+## Membuat skema database
+
+Buat database PostgreSQL terlebih dahulu, kemudian jalankan skrip:
 
 ```bash
+psql -h localhost -U postgres -d localkarya -f docs/database.sql
+```
+
+Sesuaikan host, user, dan nama database dengan konfigurasi lokal. Skrip membuat tabel `users`, `products`, `orders`, `order_items`, beserta indeks yang diperlukan.
+
+## Menjalankan dan memeriksa backend
+
+```bash
+npm run db:check
 npm run dev
 ```
 
-API tersedia di `http://localhost:3000`; pemeriksaan layanan: `GET /api/health`.
+API berjalan pada `http://localhost:3000` secara default. Periksa layanan melalui `GET /api/health`.
 
-## Fitur
+## Fitur API
 
-- Registrasi/login, bcrypt password hashing, JWT 7 hari.
-- Role-based access control: customer dan admin.
+- Registrasi dan login dengan password bcrypt serta JWT berlaku 7 hari.
+- Role pengguna `customer` dan `admin`.
+- Katalog produk publik, pencarian, filter kategori/stok, pengurutan, dan pagination.
 - CRUD produk khusus admin.
-- Katalog publik dengan pencarian, filter kategori/ketersediaan stok, pengurutan, dan pagination.
-- Checkout transaksional, pemeriksaan stok, pengurangan stok, dan riwayat pesanan.
-- Dashboard admin, daftar pesanan dengan filter status dan pagination, serta perubahan status.
-- Validasi input, kode HTTP konsisten, dan error response JSON.
+- Checkout dengan transaksi PostgreSQL, penguncian stok, dan riwayat pesanan.
+- Dashboard admin, daftar pesanan, dan perubahan status pesanan.
 
-## Endpoint dan panduan
+Daftar endpoint dan contoh payload tersedia di [docs/API.md](docs/API.md). Struktur tabel dan relasi tersedia di [docs/DATABASE.md](docs/DATABASE.md), sedangkan DDL yang dapat dijalankan ada di [docs/database.sql](docs/database.sql).
 
-Lihat [`docs/API.md`](docs/API.md) untuk kontrak endpoint, parameter, contoh payload, dan kode respons. Lihat [`docs/DATABASE.md`](docs/DATABASE.md) untuk ERD konseptual, relasi, dan kamus data.
+## Migrasi data lama SQLite (opsional)
 
-## Database
+File `src/migrate-sqlite-to-postgres.js` hanya digunakan jika tim memiliki database SQLite lama di `data/localkarya.sqlite` dan memang perlu memindahkan datanya ke PostgreSQL. File tersebut bukan bagian dari proses menjalankan aplikasi baru.
 
-Database tersimpan pada `data/localkarya.sqlite` dan dibuat otomatis ketika server pertama kali berjalan. Folder data lokal tidak di-commit; data awal produk dan akun admin dibuat dari konfigurasi environment saat database kosong.
+Migrasi membutuhkan file SQLite sumber dan konfigurasi koneksi PostgreSQL yang valid. Jalankan dari folder `backend`:
 
-**Teknologi saat ini adalah SQLite lokal, bukan Supabase.** Migrasi ke Supabase memerlukan perubahan lapisan database dan pengujian ulang.
+```bash
+node src/migrate-sqlite-to-postgres.js
+```
+
+Cadangkan kedua database sebelum menjalankan migrasi. Untuk instalasi baru, cukup buat skema menggunakan `docs/database.sql`; migrasi SQLite tidak diperlukan.
 
 ## Keamanan
 
-- Jangan commit `.env` atau file database lokal.
+- Jangan commit file `.env`, kredensial, atau salinan database.
 - Gunakan `JWT_SECRET` acak minimal 32 karakter pada production.
-- Atur `CORS_ORIGIN` ke origin frontend yang dipercaya (pisahkan dengan koma).
-- Ganti password admin demo sebelum penggunaan bersama/production.
+- Ganti password admin contoh sebelum penggunaan bersama/production.
+- Atur `CORS_ORIGIN` hanya ke origin frontend yang dipercaya.

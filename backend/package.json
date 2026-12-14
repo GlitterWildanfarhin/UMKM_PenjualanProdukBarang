@@ -6,7 +6,8 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "db:check": "node -e \"require('./src/config/database').query('SELECT 1').then(() => { console.log('PostgreSQL connected'); process.exit(0); }).catch((error) => { console.error(error.message); process.exit(1); })\""
   },
   "engines": {
     "node": ">=22.5.0"
