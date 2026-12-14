@@ -3,34 +3,40 @@
 Platform marketplace UMKM lokal Kediri untuk produk batik, anyaman, kerajinan tangan, dan aksesoris.
 
 ## Struktur
-- `backend/` — REST API, autentikasi, otorisasi, transaksi, dan database SQLite.
-- `frontend/` — antarmuka pengguna (akan ditambahkan pada bagian frontend).
+- `backend/` — REST API Node.js dan Express.js, autentikasi JWT, serta akses database PostgreSQL.
+- `frontend/` — antarmuka pengguna.
+- `backend/docs/database.sql` — skrip DDL untuk membuat empat tabel database.
 
-## Backend & Database
-Backend dibuat menggunakan Node.js, Express.js, SQLite, bcryptjs, dan JSON Web Token (JWT).
+## Teknologi Backend
+Node.js, Express.js, PostgreSQL, node-postgres (`pg`), bcryptjs, dan JSON Web Token (JWT).
 
-### Menjalankan backend
-Persyaratan: Node.js 22.5 atau lebih baru.
+## Persyaratan
+- Node.js 22.5 atau lebih baru.
+- PostgreSQL 14 atau lebih baru.
 
-```bash
-cd backend
-npm install
-```
+## Menjalankan Backend
+1. Masuk ke folder backend:
+   ```bash
+   cd backend
+   npm install
+   ```
+2. Salin `.env.example` menjadi `.env`, kemudian sesuaikan `DATABASE_URL` atau konfigurasi `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, dan `DB_PASSWORD`.
+3. Buat database PostgreSQL kosong, lalu jalankan skrip DDL:
+   ```bash
+   psql "$DATABASE_URL" -f docs/database.sql
+   ```
+   Jika menggunakan konfigurasi DB_* tanpa DATABASE_URL, jalankan:
+   ```bash
+   psql -h localhost -U postgres -d localkarya -f docs/database.sql
+   ```
+4. Jalankan server:
+   ```bash
+   npm run dev
+   ```
+5. Periksa API melalui `GET http://localhost:3000/api/health`.
 
-Salin `backend/.env.example` menjadi `backend/.env`, lalu isi `JWT_SECRET` dan `ADMIN_PASSWORD` dengan nilai rahasia milik sendiri.
+## Konfigurasi Database
+Aplikasi menggunakan PostgreSQL. `DATABASE_URL` menjadi konfigurasi koneksi utama jika diisi. Jika tidak, aplikasi menggunakan konfigurasi terpisah `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, dan `DB_PASSWORD`.
 
-Windows PowerShell:
-```powershell
-Copy-Item .env.example .env
-npm run dev
-```
-
-Linux/macOS:
-```bash
-cp .env.example .env
-npm run dev
-```
-
-Server berjalan di `http://localhost:3000`. Periksa dengan `GET /api/health`.
-
-**Keamanan:** Jangan unggah file `.env`, token, password, atau database lokal ke GitHub. File `.env` dan database lokal sudah dikecualikan melalui `.gitignore`.
+## Keamanan
+Jangan unggah file `.env`, token, password, atau kredensial database ke GitHub. File rahasia `.env` diabaikan oleh `.gitignore`, sedangkan `.env.example` hanya berisi contoh konfigurasi tanpa kredensial aktif.
