@@ -1,29 +1,83 @@
-# Rancangan Database
+# Dokumentasi Database LokalKarya Kediri
 
-Implementasi backend pada paket ini menggunakan SQLite lokal (`backend/data/localkarya.sqlite`) melalui `node:sqlite`. Ini bukan integrasi Supabase.
+Backend menggunakan PostgreSQL melalui package `pg`. Skema database yang dijalankan untuk instalasi baru berada di [database.sql](database.sql). File SQL tersebut membuat empat tabel: `users`, `products`, `orders`, dan `order_items`.
 
-## Entitas dan relasi
+## Struktur tabel
 
-- `users`: data akun dan role (`customer` atau `admin`).
-- `products`: katalog produk, kategori, harga, stok, dan URL gambar.
-- `orders`: header transaksi milik satu pengguna.
-- `order_items`: rincian item per pesanan; menyimpan nama dan harga saat transaksi agar riwayat tetap terbaca ketika katalog berubah.
+### 1. `users`
 
-Relasi: `users (1) -> (N) orders`; `orders (1) -> (N) order_items`; `products (1) -> (N) order_items` (referensi produk pada detail pesanan menjadi `NULL` jika produk dihapus).
+Menyimpan akun pengguna dan peran akses.
 
-## Kamus data ringkas
-
-| Tabel | Kolom penting | Aturan |
+| Kolom | Tipe | Ketentuan |
 |---|---|---|
-| users | id, name, email, password_hash, role, created_at | email unik; role customer/admin |
-| products | id, name, description, category, price, stock, image_url, created_at | price dan stock tidak negatif |
-| orders | id, user_id, status, total, created_at | user_id mengacu users; total tidak negatif |
-| order_items | id, order_id, product_id, product_name, price, quantity | order_id mengacu orders; quantity positif |
+| id | INTEGER | Primary key, identity |
+| name | TEXT | Wajib diisi |
+| email | TEXT | Wajib diisi dan unik |
+| password_hash | TEXT | Wajib diisi; menyimpan hash kata sandi |
+| role | TEXT | Default `customer`; hanya `customer` atau `admin` |
+| created_at | TIMESTAMP | Default waktu saat data dibuat |
+
+### 2. `products`
+
+Menyimpan katalog produk UMKM.
+
+| Kolom | Tipe | Ketentuan |
+|---|---|---|
+| id | INTEGER | Primary key, identity |
+| name | TEXT | Wajib diisi |
+| description | TEXT | Default string kosong |
+| category | TEXT | Wajib diisi |
+| price | INTEGER | Wajib diisi, nilai minimal 0 |
+| stock | INTEGER | Default 0, nilai minimal 0 |
+| image_url | TEXT | Default string kosong |
+| created_at | TIMESTAMP | Default waktu saat data dibuat |
+
+### 3. `orders`
+
+Menyimpan data utama transaksi/pesanan.
+
+| Kolom | Tipe | Ketentuan |
+|---|---|---|
+| id | INTEGER | Primary key, identity |
+| user_id | INTEGER | Foreign key ke `users.id` |
+| status | TEXT | Default `pending`; dibatasi ke `pending`, `processing`, `shipped`, `completed`, atau `cancelled` |
+| total | INTEGER | Wajib diisi, nilai minimal 0 |
+| created_at | TIMESTAMP | Default waktu saat data dibuat |
+
+### 4. `order_items`
+
+Menyimpan rincian produk pada setiap pesanan.
+
+| Kolom | Tipe | Ketentuan |
+|---|---|---|
+| id | INTEGER | Primary key, identity |
+| order_id | INTEGER | Foreign key ke `orders.id`; detail terhapus jika pesanan dihapus |
+| product_id | INTEGER | Foreign key ke `products.id`; menjadi NULL jika produk dihapus |
+| product_name | TEXT | Menyimpan nama produk saat transaksi |
+| price | INTEGER | Harga saat transaksi, nilai minimal 0 |
+| quantity | INTEGER | Jumlah produk, harus lebih dari 0 |
+
+## Relasi antartabel
+
+- Satu pengguna pada `users` dapat memiliki banyak pesanan pada `orders`.
+- Satu pesanan pada `orders` dapat memiliki banyak rincian pada `order_items`.
+- Satu produk pada `products` dapat muncul pada banyak rincian pesanan.
+- `order_items.product_id` menggunakan `ON DELETE SET NULL`, sedangkan `order_items.order_id` menggunakan `ON DELETE CASCADE`.
+
+## Indeks
+
+Skrip `database.sql` membuat indeks pada `orders.user_id` dan `order_items.order_id` untuk membantu pencarian berdasarkan relasi tersebut.
 
 ## Konsistensi transaksi
 
-Checkout dijalankan dalam transaksi `BEGIN IMMEDIATE` / `COMMIT`; jika validasi atau penyimpanan gagal, proses `ROLLBACK`. Harga total dihitung dari harga produk yang dibaca server, bukan dari total kiriman browser. Stok dikurangi dalam transaksi yang sama.
+Proses checkout pada backend menggunakan transaksi PostgreSQL (`BEGIN`, `COMMIT`, dan `ROLLBACK`). Data produk dikunci saat pemeriksaan stok, total dihitung berdasarkan harga yang dibaca dari database, lalu stok diperbarui dalam transaksi yang sama.
 
-## Catatan migrasi
+## Membuat database
 
-Jika keputusan akhir tim/dosen mewajibkan Supabase, skema empat tabel dan relasinya dapat dijadikan dasar migrasi PostgreSQL. Kode koneksi dan query SQLite belum otomatis kompatibel dengan Supabase dan harus diubah serta diuji terpisah.
+Setelah database PostgreSQL dibuat, jalankan dari folder `backend`:
+
+```bash
+psql -h localhost -U postgres -d localkarya -f docs/database.sql
+```
+
+Sesuaikan parameter koneksi dengan lingkungan masing-masing. Rincian skema yang dijalankan tetap mengacu pada file [database.sql](database.sql).
